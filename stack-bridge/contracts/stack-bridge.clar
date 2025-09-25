@@ -165,3 +165,137 @@
         protocol-paused: (var-get protocol-paused),
     }
 )
+
+;; Additional constants for rewards
+(define-constant ERR_INSUFFICIENT_TREASURY (err u106))
+(define-constant PROTOCOL_FEE_BPS u1000) ;; 10% fee (1000 basis points)
+(define-constant BASIS_POINTS u10000)
+
+;; Additional data vars for rewards
+(define-data-var reward-pool uint u0)
+(define-data-var total-rewards-distributed uint u0)
+(define-data-var treasury-balance uint u0)
+(define-data-var last-reward-update uint u0)
+
+;; Additional data maps for rewards
+(define-map rewards-claimed
+    principal
+    uint
+)
+
+(define-map reward-rates
+    uint ;; stacks-block height
+    uint ;; reward rate per block per STX staked
+)
+
+;; reward distribution functions
+
+(define-public (claim-rewards)
+    (let (
+            (staker tx-sender)
+            (current-stake (unwrap! (map-get? stakes staker) ERR_NO_STAKE_FOUND))
+            (pending-rewards (get-pending-rewards staker))
+        )
+        (asserts! (> pending-rewards u0) ERR_INVALID_AMOUNT)
+        (asserts! (<= pending-rewards (var-get reward-pool))
+            ERR_INSUFFICIENT_TREASURY
+        )
+
+        (try! (as-contract (stx-transfer? pending-rewards tx-sender staker)))
+
+        (map-set rewards-claimed staker
+            (+ (default-to u0 (map-get? rewards-claimed staker)) pending-rewards)
+        )
+        (var-set reward-pool (- (var-get reward-pool) pending-rewards))
+        (var-set total-rewards-distributed
+            (+ (var-get total-rewards-distributed) pending-rewards)
+        )
+
+        (print {
+            event: "claim-rewards",
+            staker: staker,
+            amount: pending-rewards,
+        })
+        (ok pending-rewards)
+    )
+)
+
+(define-public (fund-reward-pool (amount uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        (var-set reward-pool (+ (var-get reward-pool) amount))
+
+        (print {
+            event: "fund-reward-pool",
+            amount: amount,
+            new-pool-balance: (var-get reward-pool),
+        })
+        (ok amount)
+    )
+)
+
+(define-public (transfer-to-treasury (amount uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+        (asserts! (<= amount (stx-get-balance (as-contract tx-sender)))
+            ERR_INSUFFICIENT_TREASURY
+        )
+
+        (try! (as-contract (stx-transfer? amount tx-sender CONTRACT_OWNER)))
+        (var-set treasury-balance (+ (var-get treasury-balance) amount))
+
+        (print {
+            event: "treasury-transfer",
+            amount: amount,
+        })
+        (ok amount)
+    )
+)
+
+;; reward calculation functions
+
+(define-read-only (get-pending-rewards (staker principal))
+    (match (map-get? stakes staker)
+        current-stake (let (
+                (stake-amount (get amount current-stake))
+                (stake-start (get stake-height current-stake))
+                (blocks-staked (- stacks-block-height stake-start))
+                (claimed-rewards (default-to u0 (map-get? rewards-claimed staker)))
+                (base-reward (/ (* stake-amount blocks-staked) u100000)) ;; Simple linear calculation
+            )
+            (if (> base-reward claimed-rewards)
+                (- base-reward claimed-rewards)
+                u0
+            )
+        )
+        u0
+    )
+)
+
+(define-read-only (get-reward-pool-status)
+    {
+        reward-pool: (var-get reward-pool),
+        total-rewards-distributed: (var-get total-rewards-distributed),
+        treasury-balance: (var-get treasury-balance),
+    }
+)
+
+(define-read-only (get-staker-info (staker principal))
+    (match (map-get? stakes staker)
+        current-stake
+        {
+            stake: (some current-stake),
+            pending-rewards: (get-pending-rewards staker),
+            total-claimed: (default-to u0 (map-get? rewards-claimed staker)),
+        }
+        {
+            stake: none,
+            pending-rewards: u0,
+            total-claimed: u0,
+        }
+    )
+)
