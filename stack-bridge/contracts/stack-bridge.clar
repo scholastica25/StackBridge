@@ -14,6 +14,50 @@
 (define-constant UNBONDING_PERIOD u1008) ;; 7 days in blocks (assuming ~10min blocks)
 (define-constant MIN_STAKE_AMOUNT u1000000) ;; 1 STX minimum
 
+(define-constant ERR_INVALID_TREASURY_OPERATION (err u105))
+(define-constant ERR_INVALID_ORACLE_DATA (err u107))
+(define-constant ERR_ORACLE_NOT_AUTHORIZED (err u108))
+(define-constant ERR_PROJECT_NOT_FOUND (err u109))
+
+;; Additional data vars for impact tracking
+(define-data-var oracle-address (optional principal) none)
+(define-data-var total-co2-retired uint u0)
+
+;; Additional data maps for impact tracking
+(define-map carbon-projects
+    uint ;; project-id
+    {
+        name: (string-ascii 64),
+        total-funding: uint,
+        co2-retired: uint,
+        verification-hash: (string-ascii 64),
+        active: bool,
+        last-update: uint,
+    }
+)
+
+(define-map impact-events
+    uint ;; event-id
+    {
+        project-id: uint,
+        co2-amount: uint,
+        verification-data: (string-ascii 128),
+        timestamp: uint,
+        verra-id: (string-ascii 32),
+    }
+)
+
+(define-map project-counter
+    uint
+    uint
+)
+;; simple counter for project IDs
+
+(define-map event-counter
+    uint
+    uint
+)
+
 ;; data vars
 (define-data-var total-staked uint u0)
 (define-data-var protocol-paused bool false)
@@ -298,4 +342,159 @@
             total-claimed: u0,
         }
     )
+)
+
+;; oracle and impact tracking functions
+
+(define-public (set-oracle-address (oracle principal))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (var-set oracle-address (some oracle))
+        (print {
+            event: "oracle-set",
+            oracle: oracle,
+        })
+        (ok oracle)
+    )
+)
+
+(define-public (add-carbon-project
+        (name (string-ascii 64))
+        (verification-hash (string-ascii 64))
+    )
+    (let ((project-id (+ (default-to u0 (map-get? project-counter u0)) u1)))
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+
+        (map-set carbon-projects project-id {
+            name: name,
+            total-funding: u0,
+            co2-retired: u0,
+            verification-hash: verification-hash,
+            active: true,
+            last-update: stacks-block-height,
+        })
+
+        (map-set project-counter u0 project-id)
+        (print {
+            event: "project-added",
+            project-id: project-id,
+            name: name,
+        })
+        (ok project-id)
+    )
+)
+
+(define-public (record-impact-event
+        (project-id uint)
+        (co2-amount uint)
+        (verification-data (string-ascii 128))
+        (verra-id (string-ascii 32))
+    )
+    (let (
+            (event-id (+ (default-to u0 (map-get? event-counter u0)) u1))
+            (oracle (var-get oracle-address))
+        )
+        (asserts! (is-some oracle) ERR_ORACLE_NOT_AUTHORIZED)
+        (asserts! (is-eq tx-sender (unwrap-panic oracle))
+            ERR_ORACLE_NOT_AUTHORIZED
+        )
+        (asserts! (is-some (map-get? carbon-projects project-id))
+            ERR_PROJECT_NOT_FOUND
+        )
+        (asserts! (> co2-amount u0) ERR_INVALID_ORACLE_DATA)
+
+        (let ((project (unwrap-panic (map-get? carbon-projects project-id))))
+            (map-set carbon-projects project-id
+                (merge project {
+                    co2-retired: (+ (get co2-retired project) co2-amount),
+                    last-update: stacks-block-height,
+                })
+            )
+
+            (map-set impact-events event-id {
+                project-id: project-id,
+                co2-amount: co2-amount,
+                verification-data: verification-data,
+                timestamp: stacks-block-height,
+                verra-id: verra-id,
+            })
+
+            (map-set event-counter u0 event-id)
+            (var-set total-co2-retired (+ (var-get total-co2-retired) co2-amount))
+
+            (print {
+                event: "impact-recorded",
+                project-id: project-id,
+                co2-amount: co2-amount,
+                verra-id: verra-id,
+            })
+            (ok event-id)
+        )
+    )
+)
+
+(define-public (fund-project
+        (project-id uint)
+        (amount uint)
+    )
+    (let ((project (unwrap! (map-get? carbon-projects project-id) ERR_PROJECT_NOT_FOUND)))
+        (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+        (asserts! (get active project) ERR_INVALID_TREASURY_OPERATION)
+        (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+
+        (map-set carbon-projects project-id
+            (merge project {
+                total-funding: (+ (get total-funding project) amount),
+                last-update: stacks-block-height,
+            })
+        )
+
+        (print {
+            event: "project-funded",
+            project-id: project-id,
+            amount: amount,
+        })
+        (ok amount)
+    )
+)
+
+;; impact tracking read-only functions
+
+(define-read-only (get-carbon-project (project-id uint))
+    (map-get? carbon-projects project-id)
+)
+
+(define-read-only (get-impact-event (event-id uint))
+    (map-get? impact-events event-id)
+)
+
+(define-read-only (get-total-environmental-impact)
+    {
+        total-co2-retired: (var-get total-co2-retired),
+        total-projects: (default-to u0 (map-get? project-counter u0)),
+        total-events: (default-to u0 (map-get? event-counter u0)),
+    }
+)
+
+(define-read-only (calculate-user-impact (staker principal))
+    (let (
+            (stake-info (map-get? stakes staker))
+            (total-staked-amount (var-get total-staked))
+            (total-co2 (var-get total-co2-retired))
+        )
+        (match stake-info
+            user-stake (if (> total-staked-amount u0)
+                (/ (* (get amount user-stake) total-co2) total-staked-amount)
+                u0
+            )
+            u0
+        )
+    )
+)
+
+(define-read-only (get-oracle-info)
+    {
+        oracle-address: (var-get oracle-address),
+        total-co2-retired: (var-get total-co2-retired),
+    }
 )
